@@ -1,168 +1,86 @@
 # Surge
 
-**A distributed load-testing platform with an elastic, self-scaling container fleet.**
+**A command-line load-testing tool that tells you when not to trust its results.**
 
-Surge spins up a fleet of load-generator containers, drives a precise global request rate at a target system, **automatically scales the fleet when the fleet itself becomes the bottleneck**, and monitors both the load generators and the system under test — aborting automatically if the target breaches its error budget.
+Surge sends HTTP requests to an API at a rate you choose, measures how the API copes, and reports
+latency, errors and throughput. It also measures itself. If Surge could not keep up with the rate
+you asked for, it says so instead of blaming the API.
 
-> ⚠️ **Status: design complete, implementation starting.** See [`docs/DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md) for the phased build plan.
+> **Status:** v1 is in development. The documentation describes the v1 design. So far,
+> `surge run` checks a scenario and prints its plan, but does not send requests yet.
 
-> 🆕 **New here?** [**Surge, Explained Simply**](docs/PROJECT_EXPLAINED.md) explains what this is and why it's useful with zero jargon — analogies, real-world scenarios, and a glossary.
+## Why Surge
 
----
+A load-testing tool can run out of capacity before the API does. When that happens the report
+shows low throughput, and it looks as if the API is the limit. Surge avoids this in three ways:
 
-## Why another load tester?
+- **It sends on a schedule.** A slow response does not delay the next request, just as real users
+  do not wait for each other.
+- **It counts waiting time.** Latency is measured from when a request was *due*, so delays
+  are never hidden.
+- **It checks itself.** Surge records how late each request was sent and marks the run unreliable
+  if it fell behind.
 
-Most load testing tools have a blind spot: **they don't know when they themselves are the bottleneck.** A saturated load generator reports low throughput and *low* latency, which reads as "the target is fine, just not very fast." The conclusion is backwards.
+## Example
 
-Surge is built around three ideas that follow from taking that problem seriously:
-
-1. **The fleet measures itself.** Workers report *scheduler lag* — the gap between when a request was supposed to be sent and when it actually was. Lag catches CPU throttling, GC pauses, connection-pool exhaustion and port exhaustion, all of which are invisible to CPU monitoring.
-2. **The fleet scales on that signal.** A closed control loop with hysteresis, cooldowns and predictive lookahead adds workers *before* a scheduled traffic spike, and drains them gracefully afterwards.
-3. **It tells you when not to trust it.** If the fleet hits its ceiling and still can't deliver the requested load, every subsequent metric is flagged `fleet_limited` and the report says so loudly.
-
----
-
-## Architecture
-
-```
-                      ┌────────────────────────────────────────────┐
-                      │                CLIENTS                     │
-                      │  surge CLI  ·  React Web UI  ·  CI action  │
-                      └───────────────────┬────────────────────────┘
-                                          │ REST + WebSocket (live run stream)
-┌─────────────────────────────────────────▼──────────────────────────────────────┐
-│                        CONTROL PLANE  (Python / FastAPI)                        │
-│                                                                                 │
-│  ┌────────────┐  ┌──────────────┐  ┌───────────────┐  ┌────────────────────┐    │
-│  │ API Server │  │ Run Manager  │  │  Autoscaler   │  │ Aggregator         │    │
-│  │ (REST/WS)  │  │ (state m/c)  │  │ (control loop)│  │ (HDR merge, 1s)    │    │
-│  └────────────┘  └──────┬───────┘  └───────┬───────┘  └─────────┬──────────┘    │
-│                         │                  │                    │               │
-│                  ┌──────▼──────────────────▼────────┐  ┌────────▼──────────┐    │
-│                  │      FleetProvider (ABC)         │  │  Safety Governor  │    │
-│                  │  DockerProvider │ K8sProvider    │  │ (SLO auto-abort)  │    │
-│                  └──────┬───────────────────────────┘  └───────────────────┘    │
-└─────────────────────────┼───────────────────────────────────────────────────────┘
-        Docker Engine API │ (or K8s API)          ▲ telemetry        │ control
-                          ▼                       │                  ▼
-     ┌────────────────────────────────────────────┴──────────────────────────┐
-     │                     WORKER FLEET  (Go containers, N×)                  │
-     │  token-bucket pacer │ worker pool │ HDR hist │ self-health probe       │
-     └───────────────────────────────┬────────────────────────────────────────┘
-                                     │ HTTP load
-                                     ▼
-     ┌───────────────────────────────────────────────────────────────────────┐
-     │      SYSTEM UNDER TEST (sample app w/ injectable bottlenecks)         │
-     └───────────────────────────────────────────────────────────────────────┘
-
-  NATS JetStream (bus) · Postgres (runs/results) · Prometheus + Grafana · cAdvisor
-```
-
-Full detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
-
----
-
-## Stack
-
-| Layer | Technology |
-|---|---|
-| Control plane | Python 3.13 · FastAPI · SQLAlchemy · asyncio |
-| Load-generator worker | Go 1.23 · HDR histogram · token-bucket pacer |
-| Fleet orchestration | Docker Engine API (`aiodocker`), pluggable → Kubernetes |
-| Message bus | NATS JetStream |
-| Storage | Postgres (+ TimescaleDB) · MinIO/S3 for artifacts |
-| Observability | Prometheus · Grafana · cAdvisor · OpenTelemetry |
-| Testing | pytest · testcontainers-python · deterministic control-loop simulation |
-
----
-
-## Example scenario
+Describe the test in YAML:
 
 ```yaml
-apiVersion: surge/v1
-name: checkout-peak
+name: browse-and-buy
+base_url: http://localhost:8080
 
-target:
-  base_url: http://sut:8080
-  allowlist_ack: true
+stages:
+  - { duration: 10, ramp_to: 50 }   # climb from 0 to 50 requests per second
+  - { duration: 30, rps: 50 }       # stay there for 30 seconds
 
-load:
-  model: open
-  stages:
-    - { duration: 30s, ramp_to_rps: 500 }
-    - { duration: 2m,  hold_rps: 500 }
-    - { duration: 10s, ramp_to_rps: 5000 }   # spike
-    - { duration: 1m,  hold_rps: 5000 }
-
-fleet:
-  min_workers: 2
-  max_workers: 20
-  worker_cpu: 1.0
-  autoscale:
-    enabled: true
-    target_utilization: 0.7
-
-scenario:
-  - name: browse
-    weight: 70
-    request: { method: GET, path: /api/products?page=${rand(1,50)} }
-    checks: [ { status: 200 }, { max_latency: 800ms } ]
-
-slo:
-  abort_if:
-    - { metric: error_rate, over: 0.25, for: 15s }
+requests:
+  - { name: browse, method: GET, path: /api/products, weight: 70 }
+  - { name: create-cart, method: POST, path: /api/cart, weight: 30 }
 ```
+
+Run it:
 
 ```bash
-surge run scenario.yaml --watch
+surge run scenario.yaml
 ```
 
----
+Surge shows live progress, prints a summary and saves the run.
 
-## Engineering highlights
-
-These are the parts worth reading the code for:
-
-| Problem | Approach |
+| Command | What it does |
 |---|---|
-| **You can't average p99s** | Workers ship serialized HDR histograms; the aggregator merges them losslessly. Proven by a property test against pooled raw samples. |
-| **Coordinated omission** | Latency measured from *intended* send time, not actual — a stalled worker can't hide its own queueing delay. |
-| **Rate accuracy across a changing fleet** | Epoch-fenced rate leases; stale `SET_RATE` messages are rejected, so a rebalance can never leave the fleet permanently off-target. |
-| **Detecting load-generator saturation** | Scheduler lag as the primary signal, since CPU% is blind to cgroup throttling, GC pauses and pool exhaustion. |
-| **Autoscaler that doesn't oscillate** | Hysteresis band, asymmetric cooldowns, max step factor, stabilization window — tested deterministically in simulation at 1000× speed. |
-| **Portability** | A `FleetProvider` interface means the same scenario runs on Docker or Kubernetes with a single flag change. |
+| `surge run <file>` | Runs a scenario and saves the result |
+| `surge list` | Lists saved runs |
+| `surge show <id>` | Shows the full result of a saved run |
 
-Each of these has an ADR explaining the alternatives considered: [`docs/DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md)
+## Built with
 
----
+Python 3.13, asyncio, aiohttp, Typer, Rich, Pydantic and SQLite. There are no servers to set up.
 
-## Quickstart
+The repository also includes a [sample API](sut/README.md) with faults that can be switched on,
+such as slow responses, errors or a small connection pool. It gives Surge something safe to test.
 
-> Not yet implemented — target UX for Phase 1.
+## Roadmap
 
-```bash
-brew install go uv        # prerequisites
+Surge starts as a single program and grows into a distributed load tester one step at a time.
 
-make up                   # start control plane, NATS, Postgres, Prometheus, Grafana, SUT
-make demo                 # run the autoscaling demo scenario end to end
+| Version | Focus |
+|---|---|
+| **v1** (in development) | Command-line tool: run scenarios, see live progress, keep a history |
+| **v2** | Several worker processes on one machine, sharing the load |
+| **v3** | Distributed workers on several machines or containers, managed by a coordinator |
+| **v4** | Autoscaling: Surge adds workers when it cannot keep up |
+| **v5** | CI support: pass/fail limits, run comparison, a GitHub Actions example |
+| **v6** | Local web dashboard: charts for saved runs and side-by-side comparison |
 
-open http://localhost:3000    # Grafana — Run Cockpit dashboard
-open http://localhost:8000/docs   # API
-```
-
----
+The [architecture guide](docs/ARCHITECTURE.md#road-to-distributed-load) explains how each step
+builds on the last.
 
 ## Documentation
 
-| Document | Contents |
-|---|---|
-| [`PROJECT_EXPLAINED.md`](docs/PROJECT_EXPLAINED.md) | **Start here** — plain-English explainer, use cases, glossary |
-| [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Components, protocol, data model, observability plane |
-| [`AUTOSCALER.md`](docs/AUTOSCALER.md) | Control loop math, guardrails, failure handling, simulation testing |
-| [`DEVELOPMENT_PLAN.md`](docs/DEVELOPMENT_PLAN.md) | Phased build plan with per-phase milestones |
-| [`DESIGN_DECISIONS.md`](docs/DESIGN_DECISIONS.md) | ADR log — the *why* behind every non-obvious choice |
-
----
+- [Surge, explained simply](docs/PROJECT_EXPLAINED.md): the idea, without jargon
+- [Getting started](GETTING_STARTED.md): a walkthrough and the scenario file reference
+- [Architecture](docs/ARCHITECTURE.md): how the tool works inside
+- [Design decisions](docs/DESIGN_DECISIONS.md): what was chosen and why
 
 ## License
 

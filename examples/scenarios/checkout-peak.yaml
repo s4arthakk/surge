@@ -1,0 +1,14 @@
+# A quiet period, then a climb to peak traffic with a mix of requests.
+name: checkout-peak
+base_url: http://localhost:8080
+
+stages:
+  - { duration: 10, ramp_to: 50 }
+  - { duration: 20, rps: 50 }
+  - { duration: 10, ramp_to: 200 }
+  - { duration: 20, rps: 200 }
+
+requests:
+  - { name: browse, method: GET, path: /api/products, weight: 70 }
+  - { name: create-cart, method: POST, path: /api/cart, weight: 20 }
+  - { name: checkout, method: POST, path: /api/checkout/1, weight: 10 }

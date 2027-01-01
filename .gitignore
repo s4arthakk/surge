@@ -1,1 +1,21 @@
-docs/*
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.ruff_cache/
+*.egg-info/
+dist/
+
+# Saved Surge runs
+.surge/
+
+# Local working notes
+/docs/DEVELOPMENT_PLAN.md
+/HANDOFF.md
+/.archive/

@@ -1,0 +1,9 @@
+# A short, gentle run to check that everything works.
+name: smoke
+base_url: http://localhost:8080
+
+stages:
+  - { duration: 10, rps: 50 }
+
+requests:
+  - { name: browse, method: GET, path: /api/products }
